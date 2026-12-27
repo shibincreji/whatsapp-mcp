@@ -130,3 +130,7 @@ claude mcp remove whatsapp --scope user
 ```
 
 Then remove the `whatsapp` entry from `claude_desktop_config.json` if you added it, turn off Full Disk Access if nothing else needs it, and delete this folder.
+
+## Licence
+
+[MIT](LICENSE)
