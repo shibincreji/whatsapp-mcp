@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+config.local.json
+
+# Personal settings and notes. config.json can name private chats.
+config.json
+CLAUDE.md
+BUILD_PROMPT.md
+.claude/
+*.log

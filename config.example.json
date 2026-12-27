@@ -1,0 +1,8 @@
+{
+  "dbDir": "~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared",
+  "dbFile": "ChatStorage.sqlite",
+  "snapshotTtlSeconds": 120,
+  "maxMessagesPerCall": 200,
+  "timezone": "Asia/Kolkata",
+  "excludedChats": []
+}
