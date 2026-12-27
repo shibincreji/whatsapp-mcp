@@ -5,7 +5,7 @@
 export const BUSINESS_TYPE = 19;
 
 /** Return the contents of every length-delimited field with this number. Throws on malformed data. */
-function fields(buf: Uint8Array, wanted: number): Uint8Array[] {
+export function fields(buf: Uint8Array, wanted: number): Uint8Array[] {
   const found: Uint8Array[] = [];
   let pos = 0;
   const varint = (): number => {

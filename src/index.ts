@@ -7,10 +7,11 @@ import { z } from "zod";
 import { BUSINESS_TYPE } from "./business.js";
 import type { Db } from "./db.js";
 import {
-  SYSTEM_TYPES, TEXT_HIDDEN_TYPES, clean, describe, formatDate, formatUnixMs, messageBody, nowCoreData, oneLine, fileSize, parseDate, readableName, snippet,
+  SYSTEM_TYPES, TEXT_HIDDEN_TYPES, clean, describe, formatDate, formatUnixMs, messageBody, nowCoreData, oneLine, fileSize, parseDate, snippet,
   truncate, zoneLabel,
 } from "./format.js";
-import { SnapshotManager, UserError } from "./snapshot.js";
+import { looksLikePhone, parseFirstName, readableName } from "./names.js";
+import { SnapshotManager, UserError, type Snapshot } from "./snapshot.js";
 
 const configSchema = z.object({
   dbDir: z.string().min(1).transform((p) => p.replace(/^~(?=\/)/, os.homedir())),
@@ -47,6 +48,7 @@ interface ChatRow {
   sessionType: number;
   unread: number | null;
   muted: number;
+  business: number;
   lastDate: number | null;
   type: number | null;
   text: string | null;
@@ -64,6 +66,11 @@ const normalize = (s: string): string => oneLine(s).normalize("NFC").toLowerCase
 const TEXT = `CASE m.ZMESSAGETYPE WHEN ${BUSINESS_TYPE} THEN business_text(mi.ZMETADATA) ELSE m.ZTEXT END`;
 /** Documents keep their file name in ZAUTHORNAME. */
 const FILE_NAME = "CASE m.ZMESSAGETYPE WHEN 8 THEN mi.ZAUTHORNAME END";
+/** Set in ZWACHATSESSION.ZFLAGS for business accounts. Not documented; inferred from the data. */
+const BUSINESS_FLAG = 1 << 13;
+/** Business templates, and the notice that a business uses a Meta service to manage the chat. */
+const BUSINESS_MESSAGE =
+  "(b.ZMESSAGETYPE IN (19, 20, 24, 26, 42, 43) AND b.ZISFROMME = 0 OR b.ZMESSAGETYPE = 10 AND b.ZGROUPEVENTTYPE = 38)";
 const systemTypes = JSON.stringify(SYSTEM_TYPES);
 const NOT_SYSTEM = "COALESCE(ZMESSAGETYPE, -1) NOT IN (SELECT value FROM json_each(?))";
 const excluded = new Set(config.excludedChats.map(normalize).filter(Boolean));
@@ -84,7 +91,9 @@ function visibleChats(db: Db): Chat[] {
               s.ZUNREADCOUNT AS unread, m.ZMESSAGEDATE AS lastDate, m.ZMESSAGETYPE AS type, ${TEXT} AS text,
               mi.ZTITLE AS title, ${FILE_NAME} AS fileName,
               EXISTS (SELECT 1 FROM ZWACHATPUSHCONFIG p
-                       WHERE p.ZJID = s.ZCONTACTJID AND p.ZMUTEDUNTIL > ?) AS muted
+                       WHERE p.ZJID = s.ZCONTACTJID AND p.ZMUTEDUNTIL > ?) AS muted,
+              ((COALESCE(s.ZFLAGS, 0) & ${BUSINESS_FLAG}) <> 0 OR EXISTS (
+                SELECT 1 FROM ZWAMESSAGE b WHERE b.ZCHATSESSION = s.Z_PK AND ${BUSINESS_MESSAGE})) AS business
          FROM ZWACHATSESSION s
          LEFT JOIN ZWAMESSAGE m ON m.Z_PK = (
            SELECT Z_PK FROM ZWAMESSAGE WHERE ZCHATSESSION = s.Z_PK AND ${NOT_SYSTEM}
@@ -162,26 +171,32 @@ const MESSAGE_SELECT = `
     LEFT JOIN ZWAMEDIAITEM mi ON mi.Z_PK = m.ZMEDIAITEM
     LEFT JOIN ZWAGROUPMEMBER g ON g.Z_PK = m.ZGROUPMEMBER`;
 
-/** Resolve sender names, looking up each JID at most once per call. */
-function senderNamer(db: Db): (m: MessageRow, chat: Chat) => string {
+/**
+ * Resolve sender names: saved contact, own chat with the person, WhatsApp profile name, then raw JID.
+ * ZCONTACTNAME is empty for group members in current WhatsApp versions, so contacts come from the
+ * separate contacts database. ZWAMESSAGE.ZPUSHNAME is never a name.
+ */
+function senderNamer(db: Db, contacts: Snapshot["contacts"]): (m: MessageRow, chat: Chat) => string {
   const profile = db.prepare<[string], { name: string | null }>("SELECT ZPUSHNAME AS name FROM ZWAPROFILEPUSHNAME WHERE ZJID = ?");
   const partner = db.prepare<[string], { name: string | null }>(
     "SELECT ZPARTNERNAME AS name FROM ZWACHATSESSION WHERE ZCONTACTJID = ? AND ZSESSIONTYPE = 0",
   );
-  const cache = new Map<string, string>();
-  const byJid = (jid: string): string => {
-    let name = cache.get(jid);
-    if (name === undefined) {
-      name = readableName(profile.get(jid)?.name) ?? readableName(partner.get(jid)?.name) ?? jid;
-      cache.set(jid, name);
+  const cache = new Map<string, string | undefined>();
+  const byJid = (jid: string): string | undefined => {
+    if (!cache.has(jid)) {
+      const contact = readableName(contacts.get(jid));
+      const chatName = readableName(partner.get(jid)?.name);
+      const saved = chatName && !looksLikePhone(chatName) ? chatName : undefined;
+      cache.set(jid, contact ?? saved ?? readableName(profile.get(jid)?.name) ?? chatName);
     }
-    return name;
+    return cache.get(jid);
   };
-  // ZWAMESSAGE.ZPUSHNAME is not used: in this database it holds encoded tokens, never a name.
   return (m, chat) => {
     if (m.fromMe) return "Me";
     if (chat.kind === "personal") return chat.label;
-    return readableName(m.contactName) ?? readableName(m.firstName) ?? (m.memberJid ? byJid(m.memberJid) : "(group)");
+    const first = parseFirstName(m.firstName);
+    const name = readableName(m.contactName) ?? first.name ?? (m.memberJid ? byJid(m.memberJid) : "(group)");
+    return name ?? (first.tag ? `${m.memberJid} (group tag: ${first.tag})` : m.memberJid!);
   };
 }
 
@@ -207,10 +222,10 @@ const server = new McpServer(
 type Reply = { content: { type: "text"; text: string }[]; isError?: boolean };
 
 /** Run a tool against the current snapshot. Unexpected errors are logged by name only, never with content. */
-function run(tool: string, fn: (db: Db) => string): Reply {
+function run(tool: string, fn: (db: Db, contacts: Snapshot["contacts"]) => string): Reply {
   try {
-    const { db, takenAt } = snapshots.get();
-    return { content: [{ type: "text", text: `${fn(db)}\n\n(Data as of ${formatUnixMs(takenAt, tz)} ${zone})` }] };
+    const { db, contacts, takenAt } = snapshots.get();
+    return { content: [{ type: "text", text: `${fn(db, contacts)}\n\n(Data as of ${formatUnixMs(takenAt, tz)} ${zone})` }] };
   } catch (err) {
     const known = err instanceof UserError;
     if (!known) console.error(`[whatsapp-mcp] ${tool} failed: ${err instanceof Error ? err.name : "unknown error"}`);
@@ -269,7 +284,7 @@ server.registerTool(
     annotations,
   },
   ({ chat: query, limit, before, includeSystem }) =>
-    run("get_chat", (db) => {
+    run("get_chat", (db, contacts) => {
       const found = resolveChat(visibleChats(db), query);
       if ("reply" in found) return found.reply;
       const { chat } = found;
@@ -302,7 +317,7 @@ server.registerTool(
       const head = `${chat.label} | ${chat.kind} | ${chat.jid ?? "no JID"}`;
       if (page.length === 0) return `${head}\nNo messages${before ? " before that point" : ""}.`;
 
-      const nameOf = senderNamer(db);
+      const nameOf = senderNamer(db, contacts);
       const lines = page.map((m) => `[${formatDate(m.date, tz)}] ${nameOf(m, chat)}: ${messageBody(m)}`);
       const older = more ? `\n\nOlder messages exist: call again with before "#${page[0]!.id}".` : "";
       return `${head}\n${page.length} messages, oldest first (times in ${zone})\n\n${lines.join("\n")}${older}`;
@@ -326,7 +341,7 @@ server.registerTool(
     annotations,
   },
   ({ query, chat: chatQuery, limit, after, before }) =>
-    run("search_messages", (db) => {
+    run("search_messages", (db, contacts) => {
       const needle = query.trim().toLowerCase();
       if (!needle) throw new UserError("Give some text to search for.");
 
@@ -356,7 +371,7 @@ server.registerTool(
       if (rows.length === 0) return "No messages match.";
 
       const byId = new Map(chats.map((c) => [c.id, c]));
-      const nameOf = senderNamer(db);
+      const nameOf = senderNamer(db, contacts);
       const lines = rows.slice(0, n).map((m) => {
         const chat = byId.get(m.chatId)!;
         return `- ${chat.label} | ${formatDate(m.date, tz)} | ${nameOf(m, chat)}: ${snippet(clean(m.text ?? ""), needle)}`;
@@ -371,7 +386,8 @@ server.registerTool(
   {
     title: "Get unread WhatsApp messages",
     description:
-      "Unread messages grouped by chat, most recently active chat first. Muted chats are skipped and counted at the end. " +
+      "Unread messages grouped by chat: people first, then businesses, then groups, newest activity first within each. " +
+      "Every chat gets one message before any gets more. Muted chats are skipped and counted at the end. " +
       "Does not mark anything as read.",
     inputSchema: {
       limit: z.number().default(50).describe(`Messages to return in total, at most ${max}`),
@@ -382,9 +398,10 @@ server.registerTool(
     annotations,
   },
   ({ limit, perChat, type, includeMuted }) =>
-    run("get_unread", (db) => {
+    run("get_unread", (db, contacts) => {
       const unread = visibleChats(db).filter((c) => (c.unread ?? 0) !== 0 && (type === "all" || c.kind === type));
-      const shown = unread.filter((c) => includeMuted || !c.muted);
+      const rank = (c: Chat): number => (c.kind === "group" ? 2 : c.business ? 1 : 0);
+      const wanted = unread.filter((c) => includeMuted || !c.muted).sort((a, b) => rank(a) - rank(b));
       // Unread messages are the newest incoming ones since the person last wrote in the chat.
       const newest = db.prepare<(string | number)[], MessageRow>(
         `${MESSAGE_SELECT}
@@ -393,24 +410,46 @@ server.registerTool(
               (SELECT MAX(ZMESSAGEDATE) FROM ZWAMESSAGE WHERE ZCHATSESSION = ? AND ZISFROMME = 1), -1e18)
           ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT ?`,
       );
-      const nameOf = senderNamer(db);
-      let left = clamp(limit);
-      const blocks = shown.map((c) => {
-        const count = c.unread ?? 0;
-        const head = `${c.label} | ${c.kind} | ${c.jid ?? "no JID"} | `;
-        if (count < 0) return `${head}marked unread`;
-        const want = Math.min(count, clamp(perChat), left);
-        const rows = want > 0 ? newest.all(c.id, systemTypes, c.id, want).reverse() : [];
-        left -= rows.length;
-        const note = rows.length < count ? `, showing ${rows.length}` : "";
-        const lines = rows.map((m) => `  [${formatDate(m.date, tz)}] ${nameOf(m, c)}: ${messageBody(m)}`);
-        return [`${head}${count} unread${note}`, ...lines].join("\n");
+      const nameOf = senderNamer(db, contacts);
+      const entries = wanted.map((chat) => {
+        const count = Math.min(chat.unread ?? 0, clamp(perChat));
+        return { chat, rows: count > 0 ? newest.all(chat.id, systemTypes, chat.id, count) : [], take: 0 };
       });
-      const muted = unread.length - shown.length;
-      const mutedCount = unread.filter((c) => c.muted).reduce((sum, c) => sum + Math.max(c.unread ?? 0, 0), 0);
-      const skipped = muted > 0 ? `\n\nSkipped ${muted} muted chats with ${mutedCount} unread. Use includeMuted to see them.` : "";
+      // Hand out the limit one message at a time, in order, so every chat gets one before any gets more.
+      let left = clamp(limit);
+      for (let round = 1; left > 0 && entries.some((e) => e.rows.length >= round); round++) {
+        for (const e of entries) {
+          if (left === 0) break;
+          if (e.rows.length < round) continue;
+          e.take = round;
+          left--;
+        }
+      }
+      const cut = entries.filter((e) => e.rows.length > 0 && e.take === 0);
+      const shown = entries.filter((e) => !cut.includes(e));
+
+      const blocks = shown.map(({ chat: c, rows, take }) => {
+        const count = c.unread ?? 0;
+        const kind = c.kind === "personal" && c.business ? "business" : c.kind;
+        const note = rows.length === 0 ? ", messages not on this Mac" : take < count ? `, showing newest ${take}` : "";
+        const status = count < 0 ? "marked unread" : `${count} unread${note}`;
+        const lines = rows
+          .slice(0, take)
+          .reverse()
+          .map((m) => `  [${formatDate(m.date, tz)}] ${nameOf(m, c)}: ${messageBody(m)}`);
+        return [`${c.label} | ${kind} | ${c.jid ?? "no JID"} | ${status}`, ...lines].join("\n");
+      });
+      const unreadIn = (chats: Chat[]): number => chats.reduce((sum, c) => sum + Math.max(c.unread ?? 0, 0), 0);
+      const notes: string[] = [];
+      if (cut.length > 0) {
+        notes.push(`Limit reached: ${cut.length} more chats with ${unreadIn(cut.map((e) => e.chat))} unread are not shown. Raise the limit to see them.`);
+      }
+      const muted = unread.filter((c) => !wanted.includes(c));
+      if (muted.length > 0) {
+        notes.push(`Skipped ${muted.length} muted chats with ${unreadIn(muted)} unread. Use includeMuted to see them.`);
+      }
       const head = shown.length > 0 ? `${shown.length} chats with unread messages (times in ${zone})` : "No unread messages.";
-      return `${[head, ...blocks].join("\n\n")}${skipped}`;
+      return [head, ...blocks, notes.join("\n")].filter(Boolean).join("\n\n");
     }),
 );
 
@@ -426,7 +465,7 @@ server.registerTool(
     annotations,
   },
   ({ chat: chatQuery, limit }) =>
-    run("list_starred", (db) => {
+    run("list_starred", (db, contacts) => {
       const scope = scopeChats(db, chatQuery);
       if ("reply" in scope) return scope.reply;
       const n = clamp(limit);
@@ -439,7 +478,7 @@ server.registerTool(
         .all(idList(scope.chats), n + 1);
       if (rows.length === 0) return "No starred messages found in this Mac's copy of WhatsApp.";
       const byId = new Map(scope.chats.map((c) => [c.id, c]));
-      const nameOf = senderNamer(db);
+      const nameOf = senderNamer(db, contacts);
       const lines = rows.slice(0, n).map((m) => {
         const chat = byId.get(m.chatId)!;
         return `- ${chat.label} | ${formatDate(m.date, tz)} | ${nameOf(m, chat)}: ${messageBody(m)}`;
@@ -483,7 +522,7 @@ server.registerTool(
     annotations,
   },
   ({ query, type, sender, chat: chatQuery, limit, after, before }) =>
-    run("find_media", (db) => {
+    run("find_media", (db, contacts) => {
       const scope = scopeChats(db, chatQuery);
       if ("reply" in scope) return scope.reply;
 
@@ -504,7 +543,7 @@ server.registerTool(
       }
 
       const byId = new Map(scope.chats.map((c) => [c.id, c]));
-      const nameOf = senderNamer(db);
+      const nameOf = senderNamer(db, contacts);
       const from = sender === undefined ? "" : normalize(sender);
       // Names are resolved outside SQL, so the sender filter and the limit are applied here.
       const matches = db

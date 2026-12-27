@@ -83,14 +83,6 @@ export function snippet(text: string, needle: string, radius = 80): string {
   return `${start > 0 ? "…" : ""}${part}${end < text.length ? "…" : ""}`;
 }
 
-/** Some name columns hold encoded tokens instead of a name. Return undefined for those and for blanks. */
-export function readableName(s: string | null | undefined): string | undefined {
-  const name = oneLine(s ?? "");
-  if (!name) return undefined;
-  const encoded = /^[A-Za-z0-9+/]{16,}={0,2}$/.test(name) && /[0-9+/=]/.test(name);
-  return encoded ? undefined : name;
-}
-
 function wallClock(ms: number, timeZone: string): Record<string, string> {
   const parts = new Intl.DateTimeFormat("en-GB", {
     timeZone, hourCycle: "h23",

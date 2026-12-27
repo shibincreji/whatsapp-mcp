@@ -6,6 +6,7 @@ import { openSnapshot, type Db } from "./db.js";
 const PREFIX = "whatsapp-mcp-snapshot-";
 const SUFFIXES = ["", "-wal", "-shm"] as const;
 const MAX_ATTEMPTS = 3;
+const CONTACTS_FILE = "ContactsV2.sqlite";
 
 export interface SnapshotOptions {
   dbDir: string;
@@ -15,6 +16,8 @@ export interface SnapshotOptions {
 
 export interface Snapshot {
   db: Db;
+  /** Saved contact names, by phone JID and by @lid JID. */
+  contacts: ReadonlyMap<string, string>;
   dir: string;
   takenAt: number;
 }
@@ -50,6 +53,34 @@ function copyFiles(source: string, target: string): boolean {
     }
   }
   return fingerprint(source) === before;
+}
+
+/** Read contact names from a copy that is deleted again straight away. Names are optional, so failures are not fatal. */
+function loadContacts(dbDir: string, dir: string): Map<string, string> {
+  const names = new Map<string, string>();
+  const target = path.join(dir, CONTACTS_FILE);
+  try {
+    copyFiles(path.join(dbDir, CONTACTS_FILE), target);
+    const db = openSnapshot(target);
+    try {
+      const rows = db
+        .prepare<[], { jid: string | null; lid: string | null; name: string }>(
+          "SELECT ZWHATSAPPID AS jid, ZLID AS lid, ZFULLNAME AS name FROM ZWAADDRESSBOOKCONTACT WHERE ZFULLNAME <> ''",
+        )
+        .all();
+      for (const { jid, lid, name } of rows) {
+        if (jid) names.set(jid, name);
+        if (lid) names.set(lid, name);
+      }
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    console.error(`[whatsapp-mcp] contact names unavailable: ${errorCode(err)}`);
+  } finally {
+    for (const suffix of SUFFIXES) fs.rmSync(target + suffix, { force: true });
+  }
+  return names;
 }
 
 export class SnapshotManager {
@@ -104,7 +135,9 @@ export class SnapshotManager {
         // If WhatsApp wrote during every attempt, accept the last copy only if it passes the check below.
         if (stable || attempt >= MAX_ATTEMPTS) {
           db = openSnapshot(target);
-          if (db.pragma("quick_check(1)", { simple: true }) === "ok") return { db, dir, takenAt };
+          if (db.pragma("quick_check(1)", { simple: true }) === "ok") {
+            return { db, contacts: loadContacts(this.options.dbDir, dir), dir, takenAt };
+          }
           if (attempt >= MAX_ATTEMPTS) throw new Error("integrity check failed");
         }
       } catch (err) {
