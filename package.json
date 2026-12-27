@@ -10,7 +10,9 @@
   },
   "scripts": {
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "check-names": "npm run build && node scripts/check-names.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

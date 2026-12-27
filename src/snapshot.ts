@@ -20,6 +20,8 @@ export interface People {
   names: ReadonlyMap<string, string>;
   /** Phone numbers by @lid JID. */
   phones: ReadonlyMap<string, string>;
+  /** Names businesses registered with WhatsApp, by phone JID and by @lid JID. */
+  businesses: ReadonlyMap<string, { name: string; verified: boolean }>;
 }
 
 export interface Snapshot {
@@ -81,7 +83,7 @@ function copyFiles(source: string, target: string): boolean {
  * These only improve sender names, so failures are not fatal.
  */
 function readOnce<Row>(dbDir: string, dir: string, file: string, sql: string): Row[] {
-  const target = path.join(dir, file);
+  const target = path.join(dir, path.basename(file));
   try {
     copyFiles(path.join(dbDir, file), target);
     const db = openSnapshot(target);
@@ -114,7 +116,17 @@ function loadPeople(dbDir: string, dir: string): People {
     "SELECT ZIDENTIFIER AS lid, ZPHONENUMBER AS phone FROM ZWAZACCOUNT WHERE ZIDENTIFIER <> '' AND ZPHONENUMBER <> ''",
   );
   for (const { lid, phone } of accounts) phones.set(lid, phone);
-  return { names, phones };
+  const businesses = new Map<string, { name: string; verified: boolean }>();
+  const registered = readOnce<{ jid: string | null; phoneJid: string | null; name: string; level: number | null }>(
+    dbDir, dir, "Biz/Biz.sqlite",
+    "SELECT ZJID AS jid, ZPHONENUMBERJID AS phoneJid, ZNAME AS name, ZVERIFICATIONLEVEL AS level FROM ZWABIZVERIFIEDNAMEDATA WHERE ZNAME <> ''",
+  );
+  for (const { jid, phoneJid, name, level } of registered) {
+    // Level 1 is a small business whose name WhatsApp has not checked. Inferred from the data.
+    const business = { name, verified: (level ?? 0) >= 2 };
+    for (const id of [jid, phoneJid]) if (id) businesses.set(id, business);
+  }
+  return { names, phones, businesses };
 }
 
 export class SnapshotManager {

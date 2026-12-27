@@ -29,8 +29,8 @@ server.registerTool(
     annotations,
   },
   ({ limit, unreadOnly, type }) =>
-    run("list_recent_chats", (db) => {
-      const matching = visibleChats(db).filter((c) => (type === "all" || c.kind === type) && (!unreadOnly || (c.unread ?? 0) !== 0));
+    run("list_recent_chats", (db, people) => {
+      const matching = visibleChats(db, people).filter((c) => (type === "all" || c.kind === type) && (!unreadOnly || (c.unread ?? 0) !== 0));
       const shown = matching.slice(0, clamp(limit));
       if (shown.length === 0) return "No chats match.";
       const lines = shown.map((c) => {
@@ -63,7 +63,7 @@ server.registerTool(
   },
   ({ chat: query, limit, before, includeSystem }) =>
     run("get_chat", (db, people) => {
-      const found = resolveChat(visibleChats(db), query);
+      const found = resolveChat(visibleChats(db, people), query);
       if ("reply" in found) return found.reply;
       const { chat } = found;
 
@@ -123,7 +123,7 @@ server.registerTool(
       const needle = query.trim().toLowerCase();
       if (!needle) throw new UserError("Give some text to search for.");
 
-      const scope = scopeChats(db, chatQuery);
+      const scope = scopeChats(db, people, chatQuery);
       if ("reply" in scope) return scope.reply;
       const { chats } = scope;
 
@@ -177,7 +177,7 @@ server.registerTool(
   },
   ({ limit, perChat, type, includeMuted }) =>
     run("get_unread", (db, people) => {
-      const unread = visibleChats(db).filter((c) => (c.unread ?? 0) !== 0 && (type === "all" || c.kind === type));
+      const unread = visibleChats(db, people).filter((c) => (c.unread ?? 0) !== 0 && (type === "all" || c.kind === type));
       const rank = (c: Chat): number => (c.kind === "group" ? 2 : c.business ? 1 : 0);
       const wanted = unread.filter((c) => includeMuted || !c.muted).sort((a, b) => rank(a) - rank(b));
       // Unread messages are the newest incoming ones since the person last wrote in the chat.
@@ -244,7 +244,7 @@ server.registerTool(
   },
   ({ chat: chatQuery, limit }) =>
     run("list_starred", (db, people) => {
-      const scope = scopeChats(db, chatQuery);
+      const scope = scopeChats(db, people, chatQuery);
       if ("reply" in scope) return scope.reply;
       const n = clamp(limit);
       const rows = db
@@ -301,7 +301,7 @@ server.registerTool(
   },
   ({ query, type, sender, chat: chatQuery, limit, after, before }) =>
     run("find_media", (db, people) => {
-      const scope = scopeChats(db, chatQuery);
+      const scope = scopeChats(db, people, chatQuery);
       if ("reply" in scope) return scope.reply;
 
       let where = `${MEDIA_FILTERS[type]} AND m.ZCHATSESSION IN (SELECT value FROM json_each(?))`;

@@ -127,7 +127,7 @@ async function readCopy(file: string, page: number): Promise<Content[] | undefin
 function lookUp(id: number, maxAgeSeconds?: number): { m: MessageRow; head: string } {
   const { db, people } = snapshots.get(maxAgeSeconds);
   const m = db.prepare<[number], MessageRow>(`${MESSAGE_SELECT} WHERE m.Z_PK = ?`).get(id);
-  const chat = m && visibleChats(db).find((c) => c.id === m.chatId);
+  const chat = m && visibleChats(db, people).find((c) => c.id === m.chatId);
   if (!m || !chat) throw new UserError("No file has that id. Use find_media to get one.");
   const sender = senderNamer(db, people)(m, chat);
   const head = `${chat.label} | ${formatDate(m.date, tz)} | ${sender} | ${truncate(oneLine(describe(m)), 200)} (${fileSize(m.size)})`;

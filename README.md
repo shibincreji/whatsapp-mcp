@@ -25,7 +25,7 @@ flowchart LR
 | `src/protobuf.ts` | Reads WhatsApp's binary fields |
 | `src/business.ts` | Decodes the text of business notifications |
 | `src/details.ts` | Decodes calls, polls, reactions and replies |
-| `src/names.ts` | Reads sender names |
+| `src/names.ts` | Decides what every chat and sender is called |
 
 ## What it does
 
@@ -46,6 +46,7 @@ flowchart LR
 | `open_file` | `id` (from `find_media` or `shared_inbox`), `page` = 1 | One downloaded file: PDFs, Word documents and text files as text, photos and scanned pages as pictures |
 
 - `chat` is a name (partial, any case) or an exact JID. If several chats match, you get the candidates.
+- Names follow one order everywhere: saved contact, business name checked by WhatsApp, name the person chose, then the number. Names people chose themselves start with `~`, because anyone can pick any name. Unsaved chats show the number too, such as `Example Bank (+91 …)`, and you can search by either.
 - Dates look like `2026-12-27` or `2026-12-27 18:30`, in the time zone set in `config.json`. `after` is inclusive and `before` is exclusive.
 - `before` in `get_chat` also accepts the `#id` marker printed at the end of a reply, to read the next older page.
 - System messages (group changes, `[chat history shared]` notices for new members, and notices WhatsApp adds itself) never affect chat order or previews. `get_chat` hides them unless `includeSystem` is true.
@@ -58,7 +59,7 @@ flowchart LR
 
 ## Privacy and safety
 
-- The server copies the three `ChatStorage.sqlite` files to a private temp folder and opens only that copy, read-only. It reads contact names and phone numbers from copies of `ContactsV2.sqlite` and `LID.sqlite` in the same way, and deletes those copies straight away. `src/db.ts` refuses any path inside the WhatsApp folder.
+- The server copies the three `ChatStorage.sqlite` files to a private temp folder and opens only that copy, read-only. It reads contact names, phone numbers and business names from copies of `ContactsV2.sqlite`, `LID.sqlite` and `Biz/Biz.sqlite` in the same way, and deletes those copies straight away. `src/db.ts` refuses any path inside the WhatsApp folder.
 - `open_file` copies only the file you ask for, from WhatsApp's `Message/Media` folder and nowhere else, and deletes the copy after reading it. Files it cannot show (such as videos) stay as a private copy until the server exits.
 - The copy is deleted when it is older than `snapshotTtlSeconds` (2 minutes by default) or the server exits, and the next question takes a new one. If the server is killed, the next start deletes the leftover copy, in either of the temp folders macOS may use.
 - The server itself makes no network calls and cannot send messages. Logs contain only status and error names.
@@ -118,7 +119,7 @@ Run `which node` for the first path. Desktop apps usually do not see a Node inst
 
 ## Excluding chats
 
-Add the full chat name (any case), the JID, or the part of the JID before `@` to `excludedChats` in `config.json`, then restart the server:
+Add the full chat name (any case), the number as shown, either JID (phone or `@lid`), or the part of the JID before `@` to `excludedChats` in `config.json`, then restart the server:
 
 ```json
 "excludedChats": ["Family", "910000000000@s.whatsapp.net"]
@@ -139,9 +140,14 @@ Add the full chat name (any case), the JID, or the part of the JID before `@` to
 - `list_starred` has only been tested with simulated stars, because the test database had none.
 - `[business message]` shows a notification's header, body and footer, but not its buttons.
 - Group members who are not saved contacts and have no profile name here show as their phone number, or as a raw ID such as `…@lid` if there is no number either. If they set a tag for the group, it is shown next to it.
+- WhatsApp's levels for business names are undocumented. Names at levels 2 and 3 count as checked, and level 1 gets a `~`.
 - Business accounts are recognised from undocumented flags and message types, so a small business using an ordinary account counts as a person.
 - Message types that could not be identified show as `[type N]` (about 1% of messages in testing). The labels are in `src/format.ts`. `[deleted]` (type 14) and type 10 as `[system]` are likely, not certain.
 - Only messages synced to WhatsApp Desktop on this Mac are available.
+
+## Checking names
+
+`npm test` checks the naming rules with made-up people. `npm run check-names` prints the names of your 20 most recent chats and where each came from, without any message text.
 
 ## Removing it
 

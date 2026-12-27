@@ -6,7 +6,7 @@ import { BUSINESS_TYPE } from "./business.js";
 import type { Db } from "./db.js";
 import { CALL_TYPE, POLL_TYPE, readReactions } from "./details.js";
 import { SYSTEM_TYPES, formatDate, formatUnixMs, nowCoreData, oneLine, parseDate, zoneLabel } from "./format.js";
-import { looksLikePhone, parseFirstName, phoneOrJid, readableName } from "./names.js";
+import { nameResolver, parseFirstName, readableName } from "./names.js";
 import { SnapshotManager, UserError, type People } from "./snapshot.js";
 
 const configSchema = z.object({
@@ -41,6 +41,8 @@ export interface ChatRow {
   id: number;
   name: string | null;
   jid: string | null;
+  /** The same person under their other kind of JID: phone or @lid. */
+  otherJid: string | null;
   sessionType: number;
   unread: number | null;
   muted: number;
@@ -53,7 +55,10 @@ export interface ChatRow {
 }
 
 export interface Chat extends ChatRow {
+  /** Name to show for the chat, with the number for people who are not saved contacts. */
   label: string;
+  /** The same name without the number, for sender names. */
+  shortName: string;
   kind: "personal" | "group";
 }
 
@@ -75,19 +80,24 @@ export const systemTypes = JSON.stringify(SYSTEM_TYPES);
 export const NOT_SYSTEM = "COALESCE(ZMESSAGETYPE, -1) NOT IN (SELECT value FROM json_each(?))";
 const excluded = new Set(config.excludedChats.map(normalize).filter(Boolean));
 
-export function isExcluded(name: string, jid: string | null): boolean {
-  const j = normalize(jid ?? "");
-  return excluded.has(normalize(name)) || (j !== "" && (excluded.has(j) || excluded.has(j.split("@")[0]!)));
+/** Every name a chat can be found or excluded by, including the one stored in the chat list. */
+const chatNames = (c: Chat): string[] => [c.label, c.shortName, c.name ?? ""].map(normalize).filter(Boolean);
+
+function isExcluded(c: Chat): boolean {
+  const jids = [c.jid, c.otherJid].map((jid) => normalize(jid ?? "")).filter(Boolean);
+  return [...chatNames(c), ...jids, ...jids.map((jid) => jid.split("@")[0]!)].some((key) => excluded.has(key));
 }
 
 /**
  * Every chat the tools may show. Every tool goes through this, so exclusions apply everywhere.
  * The last message ignores system messages; chats with nothing else have no last message and sort to the end.
  */
-export function visibleChats(db: Db): Chat[] {
+export function visibleChats(db: Db, people: People): Chat[] {
+  const names = nameResolver(db, people);
   const rows = db
     .prepare<[number, string], ChatRow>(
-      `SELECT s.Z_PK AS id, s.ZPARTNERNAME AS name, s.ZCONTACTJID AS jid, s.ZSESSIONTYPE AS sessionType,
+      `SELECT s.Z_PK AS id, s.ZPARTNERNAME AS name, s.ZCONTACTJID AS jid,
+              CASE s.ZSESSIONTYPE WHEN 0 THEN s.ZCONTACTIDENTIFIER END AS otherJid, s.ZSESSIONTYPE AS sessionType,
               s.ZUNREADCOUNT AS unread, m.ZMESSAGEDATE AS lastDate, m.ZMESSAGETYPE AS type, ${TEXT} AS text,
               mi.ZTITLE AS title, ${DETAIL} AS detail,
               EXISTS (SELECT 1 FROM ZWACHATPUSHCONFIG p
@@ -104,12 +114,15 @@ export function visibleChats(db: Db): Chat[] {
     )
     .all(nowCoreData(), systemTypes);
   return rows
-    .map((r): Chat => ({
-      ...r,
-      label: readableName(r.name) ?? r.jid ?? `chat ${r.id}`,
-      kind: r.sessionType === 1 ? "group" : "personal",
-    }))
-    .filter((c) => !isExcluded(c.label, c.jid));
+    .map((r): Chat => {
+      if (r.sessionType === 1) {
+        const label = readableName(r.name) ?? r.jid ?? `chat ${r.id}`;
+        return { ...r, label, shortName: label, kind: "group" };
+      }
+      const { name, label } = names([r.jid, r.otherJid], r.name);
+      return { ...r, label: label || `chat ${r.id}`, shortName: name || `chat ${r.id}`, kind: "personal" };
+    })
+    .filter((c) => !isExcluded(c));
 }
 
 export function lastSeen(c: Chat): string {
@@ -123,8 +136,8 @@ export function resolveChat(chats: Chat[], query: string): { chat: Chat } | { re
   const byJid = chats.find((c) => normalize(c.jid ?? "") === q);
   if (byJid) return { chat: byJid };
 
-  const partial = chats.filter((c) => normalize(c.label).includes(q));
-  const exact = partial.filter((c) => normalize(c.label) === q);
+  const partial = chats.filter((c) => chatNames(c).some((n) => n.includes(q)));
+  const exact = partial.filter((c) => chatNames(c).includes(q));
   const matches = exact.length > 0 ? exact : partial;
   if (matches.length === 1) return { chat: matches[0]! };
   if (matches.length === 0) return { reply: "No chat matches that name or JID." };
@@ -135,8 +148,8 @@ export function resolveChat(chats: Chat[], query: string): { chat: Chat } | { re
 }
 
 /** All visible chats, or the one that was asked for. */
-export function scopeChats(db: Db, query: string | undefined): { chats: Chat[] } | { reply: string } {
-  const chats = visibleChats(db);
+export function scopeChats(db: Db, people: People, query: string | undefined): { chats: Chat[] } | { reply: string } {
+  const chats = visibleChats(db, people);
   if (query === undefined) return { chats };
   const found = resolveChat(chats, query);
   return "reply" in found ? found : { chats: [found.chat] };
@@ -181,38 +194,24 @@ export const MESSAGE_SELECT = `
 export type Namer = ((m: MessageRow, chat: Chat) => string) & { reactions(m: MessageRow, chat: Chat): string };
 
 /**
- * Resolve sender names: saved contact, own chat with the person, WhatsApp profile name,
- * phone number, then raw JID.
- * ZCONTACTNAME is empty for group members in current WhatsApp versions, so contacts come from the
- * separate contacts database. ZWAMESSAGE.ZPUSHNAME is never a name.
+ * Name message senders and reactors with the same resolver as chats. Numbers are left out where there is a
+ * name, to keep messages short. ZWAMESSAGE.ZPUSHNAME is never a name.
  */
 export function senderNamer(db: Db, people: People): Namer {
-  const profile = db.prepare<[string], { name: string | null }>("SELECT ZPUSHNAME AS name FROM ZWAPROFILEPUSHNAME WHERE ZJID = ?");
-  const partner = db.prepare<[string], { name: string | null }>(
-    "SELECT ZPARTNERNAME AS name FROM ZWACHATSESSION WHERE ZCONTACTJID = ? AND ZSESSIONTYPE = 0",
-  );
-  const cache = new Map<string, string | undefined>();
-  const byJid = (jid: string): string | undefined => {
-    if (!cache.has(jid)) {
-      const contact = readableName(people.names.get(jid));
-      const chatName = readableName(partner.get(jid)?.name);
-      const saved = chatName && !looksLikePhone(chatName) ? chatName : undefined;
-      cache.set(jid, contact ?? saved ?? readableName(profile.get(jid)?.name) ?? chatName);
-    }
-    return cache.get(jid);
-  };
+  const names = nameResolver(db, people);
   const sender = (m: MessageRow, chat: Chat): string => {
     if (m.fromMe) return "Me";
-    if (chat.kind === "personal") return chat.label;
+    if (chat.kind === "personal") return chat.shortName;
     const first = parseFirstName(m.firstName);
-    const name = readableName(m.contactName) ?? first.name ?? (m.memberJid ? byJid(m.memberJid) : "(group)");
-    if (name) return name;
-    const id = phoneOrJid(m.memberJid!, people.phones);
-    return first.tag ? `${id} (group tag: ${first.tag})` : id;
+    const saved = readableName(m.contactName) ?? first.name;
+    if (saved) return saved;
+    if (!m.memberJid) return "(group)";
+    const { name, source } = names([m.memberJid]);
+    return first.tag && source === "number" ? `${name} (group tag: ${first.tag})` : name;
   };
   const reactor = (jid: string | undefined, chat: Chat): string => {
     if (jid === undefined || ownJids(db).has(jid)) return "Me";
-    return chat.kind === "personal" ? chat.label : (byJid(jid) ?? phoneOrJid(jid, people.phones));
+    return chat.kind === "personal" ? chat.shortName : names([jid]).name;
   };
   return Object.assign(sender, {
     reactions(m: MessageRow, chat: Chat): string {

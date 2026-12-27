@@ -75,7 +75,7 @@ server.registerTool(
   },
   ({ chat: query, after, before, limit }) =>
     run("summarize_chat", (db, people) => {
-      const found = resolveChat(visibleChats(db), query);
+      const found = resolveChat(visibleChats(db, people), query);
       if ("reply" in found) return found.reply;
       const { chat } = found;
       const range = dateRange(after, before, 7);
@@ -124,7 +124,7 @@ server.registerTool(
   },
   ({ kind, chat: chatQuery, after, before, limit }) =>
     run("find_mentions", (db, people) => {
-      const scope = scopeChats(db, chatQuery);
+      const scope = scopeChats(db, people, chatQuery);
       if ("reply" in scope) return scope.reply;
       const chats = chatQuery === undefined ? scope.chats.filter((c) => c.kind === "group") : scope.chats;
       const range = dateRange(after, before, 30);
@@ -177,7 +177,7 @@ server.registerTool(
   },
   ({ missedOnly, chat: chatQuery, after, before, limit }) =>
     run("list_calls", (db, people) => {
-      const scope = scopeChats(db, chatQuery);
+      const scope = scopeChats(db, people, chatQuery);
       if ("reply" in scope) return scope.reply;
       const range = dateRange(after, before, 30);
       const byId = new Map(scope.chats.map((c) => [c.id, c]));
@@ -222,7 +222,7 @@ server.registerTool(
   },
   ({ type, chat: chatQuery, after, before, includeMine, includeMuted, limit }) =>
     run("shared_inbox", (db, people) => {
-      const scope = scopeChats(db, chatQuery);
+      const scope = scopeChats(db, people, chatQuery);
       if ("reply" in scope) return scope.reply;
       const chats = scope.chats.filter((c) => includeMuted || !c.muted);
       const range = dateRange(after, before, 7);
@@ -282,7 +282,7 @@ server.registerTool(
   },
   ({ chat: chatQuery, after, before }) =>
     run("chat_stats", (db, people) => {
-      const scope = scopeChats(db, chatQuery);
+      const scope = scopeChats(db, people, chatQuery);
       if ("reply" in scope) return scope.reply;
       const range = dateRange(after, before, 30);
       const rows = messagesIn(db, scope.chats, range);
@@ -333,13 +333,13 @@ server.registerTool(
     annotations,
   },
   ({ days, includeBusiness, includeMuted, limit }) =>
-    run("awaiting_reply", (db) => {
+    run("awaiting_reply", (db, people) => {
       const now = nowCoreData();
       const newest = db.prepare<[number, string], MessageRow>(
         `${MESSAGE_SELECT} WHERE m.ZCHATSESSION = ? AND ${NOT_SYSTEM} ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT 1`,
       );
       const own = ownJids(db);
-      const waiting = visibleChats(db)
+      const waiting = visibleChats(db, people)
         .filter((c) => c.kind === "personal" && (includeBusiness || !c.business) && (includeMuted || !c.muted))
         .flatMap((chat) => {
           const m = newest.get(chat.id, systemTypes);
