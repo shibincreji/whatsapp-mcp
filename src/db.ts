@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
 import { businessText } from "./business.js";
+import { callText, pollText, quotedId, quotedSender } from "./details.js";
 
 export type Db = Database.Database;
 
@@ -32,7 +33,8 @@ export function openSnapshot(file: string): Db {
     db.function("ci_contains", { deterministic: true }, (text: unknown, needle: unknown) =>
       typeof text === "string" && typeof needle === "string" && text.toLowerCase().includes(needle) ? 1 : 0,
     );
-    db.function("business_text", { deterministic: true }, businessText);
+    const readers = { business_text: businessText, call_text: callText, poll_text: pollText, quoted_id: quotedId, quoted_sender: quotedSender };
+    for (const [name, reader] of Object.entries(readers)) db.function(name, { deterministic: true }, reader);
     return db;
   } catch (err) {
     db.close();

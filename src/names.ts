@@ -1,5 +1,5 @@
-import { fields } from "./business.js";
 import { oneLine } from "./format.js";
+import { decode, textOf } from "./protobuf.js";
 
 /** A name column's value, or undefined if it is blank. */
 export function readableName(s: string | null | undefined): string | undefined {
@@ -26,8 +26,7 @@ export function parseFirstName(value: string | null): { name?: string; tag?: str
   const encoded = /^\+([A-Za-z0-9+/]+={0,2})$/.exec(value ?? "")?.[1];
   if (encoded === undefined) return { name: readableName(value) };
   try {
-    const tag = fields(Buffer.from(encoded, "base64"), 1)[0];
-    return { tag: tag && readableName(new TextDecoder("utf-8", { fatal: true }).decode(tag)) };
+    return { tag: readableName(textOf(decode(Buffer.from(encoded, "base64")), 1)) };
   } catch {
     return {};
   }

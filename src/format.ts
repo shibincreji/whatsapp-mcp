@@ -13,12 +13,13 @@ const LABELS: Record<number, string> = {
   14: "deleted",
   15: "sticker",
   19: "business message",
+  46: "poll",
   59: "call",
   75: "chat history shared",
 };
 
 /** Types that show their text, caption or file name after the label. For the rest ZTITLE can be an internal ID. */
-const CAPTIONED = new Set([1, 2, 8, 11, 19, 20, 24, 26, 42, 43]);
+const CAPTIONED = new Set([1, 2, 8, 11, 19, 20, 24, 26, 42, 43, 46]);
 
 /** Not real messages: group events, and notices WhatsApp adds itself, some to many chats at once during a sync. */
 export const SYSTEM_TYPES: readonly number[] = [6, 10, 75, 89];
@@ -32,7 +33,8 @@ export interface Content {
   type: number | null;
   text: string | null;
   title: string | null;
-  fileName: string | null;
+  /** Extra text for right after the label, such as a file name. */
+  detail: string | null;
 }
 
 /** Remove control and direction characters. Keeps newlines, tabs and the joiners that emoji and Indic scripts need. */
@@ -49,14 +51,14 @@ export function truncate(s: string, max: number): string {
   return chars.length <= max ? s : chars.slice(0, max - 1).join("") + "…";
 }
 
-export function describe({ type, text, title, fileName }: Content): string {
+export function describe({ type, text, title, detail }: Content): string {
   const t = type ?? -1;
   const label = LABELS[t];
   const hidden = TEXT_HIDDEN_TYPES.includes(t);
   const body = hidden ? "" : clean(text ?? "").trim();
   if (!label) return body || (t === 0 ? "[empty message]" : `[type ${type ?? "unknown"}]`);
   const caption = CAPTIONED.has(t) ? body || clean(title ?? "").trim() : "";
-  const name = oneLine(fileName ?? "");
+  const name = oneLine(detail ?? "");
   return [`[${label}]`, name, caption === name ? "" : caption].filter(Boolean).join(" ");
 }
 
@@ -83,11 +85,18 @@ export function snippet(text: string, needle: string, radius = 80): string {
   return `${start > 0 ? "…" : ""}${part}${end < text.length ? "…" : ""}`;
 }
 
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
 function wallClock(ms: number, timeZone: string): Record<string, string> {
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone, hourCycle: "h23",
-    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
-  }).formatToParts(ms);
+  let formatter = formatters.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-GB", {
+      timeZone, hourCycle: "h23",
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+    });
+    formatters.set(timeZone, formatter);
+  }
+  const parts = formatter.formatToParts(ms);
   return Object.fromEntries(parts.map((p) => [p.type, p.value]));
 }
 

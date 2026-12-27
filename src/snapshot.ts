@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { openSnapshot, type Db } from "./db.js";
 const PREFIX = "whatsapp-mcp-snapshot-";
 const SUFFIXES = ["", "-wal", "-shm"] as const;
 const MAX_ATTEMPTS = 3;
+const MAX_MEDIA_BYTES = 200 * 1024 * 1024;
 
 export interface SnapshotOptions {
   dbDir: string;
@@ -35,6 +37,20 @@ function errorCode(err: unknown): string {
   return err instanceof Error ? err.name : "unknown";
 }
 
+/**
+ * Every folder a copy may have been left in. Apps start the server with or without TMPDIR, so os.tmpdir()
+ * can be /tmp for one and the per-user folder for another.
+ */
+function tempDirs(): string[] {
+  const dirs = [os.tmpdir(), "/tmp"];
+  try {
+    dirs.push(execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).trim());
+  } catch {
+    // The other two are still checked.
+  }
+  return [...new Set(dirs.filter((d) => d && fs.existsSync(d)).map((d) => fs.realpathSync(d)))];
+}
+
 function fingerprint(base: string): string {
   return ["", "-wal"]
     .map((s) => {
@@ -44,7 +60,7 @@ function fingerprint(base: string): string {
     .join("|");
 }
 
-/** The only code that touches the WhatsApp folder: it stats and copies the files out. */
+/** Together with copyMedia, the only code that touches the WhatsApp folder: it stats and copies files out. */
 function copyFiles(source: string, target: string): boolean {
   const before = fingerprint(source);
   for (const suffix of SUFFIXES) {
@@ -103,15 +119,17 @@ function loadPeople(dbDir: string, dir: string): People {
 
 export class SnapshotManager {
   private current: Snapshot | undefined;
+  private mediaDir: string | undefined;
+  private expiry: NodeJS.Timeout | undefined;
 
   constructor(private readonly options: SnapshotOptions) {
     this.removeStaleDirs();
   }
 
-  /** Return a snapshot no older than the TTL. Synchronous, so no query can see a half-finished swap. */
-  get(): Snapshot {
+  /** Return a snapshot no older than the TTL, or than maxAgeSeconds. Synchronous, so no query can see a half-finished swap. */
+  get(maxAgeSeconds = this.options.ttlSeconds): Snapshot {
     const old = this.current;
-    if (old && Date.now() - old.takenAt < this.options.ttlSeconds * 1000) return old;
+    if (old && Date.now() - old.takenAt < maxAgeSeconds * 1000) return old;
 
     let fresh: Snapshot;
     try {
@@ -132,10 +150,44 @@ export class SnapshotManager {
 
     this.current = fresh;
     if (old) this.dispose(old);
+    // An expired copy would be replaced anyway, so delete it instead of leaving it on disk while idle.
+    clearTimeout(this.expiry);
+    this.expiry = setTimeout(() => this.dropCurrent(), this.options.ttlSeconds * 1000);
+    this.expiry.unref();
     return fresh;
   }
 
   close(): void {
+    clearTimeout(this.expiry);
+    this.dropCurrent();
+    if (this.mediaDir) fs.rmSync(this.mediaDir, { recursive: true, force: true });
+    this.mediaDir = undefined;
+  }
+
+  /**
+   * Copy one downloaded media file into a private temp folder and return the copy's path, or undefined if
+   * the file is gone. localPath comes from ZMEDIALOCALPATH, so it is checked: only a regular file that
+   * really is inside Message/Media is copied, whatever ".." or symlinks the path contains.
+   */
+  copyMedia(localPath: string, name: string): string | undefined {
+    try {
+      const root = fs.realpathSync.native(path.join(this.options.dbDir, "Message", "Media"));
+      const source = fs.realpathSync.native(path.join(this.options.dbDir, "Message", localPath));
+      const st = fs.lstatSync(source);
+      if (!source.startsWith(root + path.sep) || !st.isFile()) throw new UserError("That file is outside WhatsApp's media folder.");
+      if (st.size > MAX_MEDIA_BYTES) throw new UserError("That file is too large to open here (over 200 MB).");
+      this.mediaDir ??= fs.mkdtempSync(path.join(os.tmpdir(), `${PREFIX}${process.pid}-files-`));
+      const target = path.join(this.mediaDir, path.basename(name));
+      fs.copyFileSync(source, target, fs.constants.COPYFILE_FICLONE);
+      fs.chmodSync(target, 0o600);
+      return target;
+    } catch (err) {
+      if (errorCode(err) === "ENOENT") return undefined;
+      throw err;
+    }
+  }
+
+  private dropCurrent(): void {
     const old = this.current;
     this.current = undefined;
     if (old) this.dispose(old);
@@ -178,14 +230,25 @@ export class SnapshotManager {
 
   /** Remove copies left by a server that was killed. Copies of servers still running are kept. */
   private removeStaleDirs(): void {
-    for (const name of fs.readdirSync(os.tmpdir())) {
-      const pid = Number(new RegExp(`^${PREFIX}(\\d+)-`).exec(name)?.[1]);
-      if (!pid || pid === process.pid) continue;
-      try {
-        process.kill(pid, 0); // Signal 0 only checks that the process exists.
-      } catch (err) {
-        if (errorCode(err) === "ESRCH") fs.rmSync(path.join(os.tmpdir(), name), { recursive: true, force: true });
+    const pattern = new RegExp(`^${PREFIX}(\\d+)-`);
+    for (const dir of tempDirs()) {
+      for (const name of fs.readdirSync(dir)) {
+        const pid = Number(pattern.exec(name)?.[1]);
+        if (!pid || pid === process.pid) continue;
+        try {
+          process.kill(pid, 0); // Signal 0 only checks that the process exists.
+        } catch (err) {
+          if (errorCode(err) === "ESRCH") this.removeStale(path.join(dir, name));
+        }
       }
+    }
+  }
+
+  private removeStale(dir: string): void {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      console.error(`[whatsapp-mcp] could not delete an old copy: ${errorCode(err)}`);
     }
   }
 }
