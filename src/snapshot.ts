@@ -6,7 +6,6 @@ import { openSnapshot, type Db } from "./db.js";
 const PREFIX = "whatsapp-mcp-snapshot-";
 const SUFFIXES = ["", "-wal", "-shm"] as const;
 const MAX_ATTEMPTS = 3;
-const CONTACTS_FILE = "ContactsV2.sqlite";
 
 export interface SnapshotOptions {
   dbDir: string;
@@ -14,10 +13,16 @@ export interface SnapshotOptions {
   ttlSeconds: number;
 }
 
+export interface People {
+  /** Saved contact names, by phone JID and by @lid JID. */
+  names: ReadonlyMap<string, string>;
+  /** Phone numbers by @lid JID. */
+  phones: ReadonlyMap<string, string>;
+}
+
 export interface Snapshot {
   db: Db;
-  /** Saved contact names, by phone JID and by @lid JID. */
-  contacts: ReadonlyMap<string, string>;
+  people: People;
   dir: string;
   takenAt: number;
 }
@@ -55,32 +60,45 @@ function copyFiles(source: string, target: string): boolean {
   return fingerprint(source) === before;
 }
 
-/** Read contact names from a copy that is deleted again straight away. Names are optional, so failures are not fatal. */
-function loadContacts(dbDir: string, dir: string): Map<string, string> {
-  const names = new Map<string, string>();
-  const target = path.join(dir, CONTACTS_FILE);
+/**
+ * Run one query on a copy of a second WhatsApp database, then delete the copy straight away.
+ * These only improve sender names, so failures are not fatal.
+ */
+function readOnce<Row>(dbDir: string, dir: string, file: string, sql: string): Row[] {
+  const target = path.join(dir, file);
   try {
-    copyFiles(path.join(dbDir, CONTACTS_FILE), target);
+    copyFiles(path.join(dbDir, file), target);
     const db = openSnapshot(target);
     try {
-      const rows = db
-        .prepare<[], { jid: string | null; lid: string | null; name: string }>(
-          "SELECT ZWHATSAPPID AS jid, ZLID AS lid, ZFULLNAME AS name FROM ZWAADDRESSBOOKCONTACT WHERE ZFULLNAME <> ''",
-        )
-        .all();
-      for (const { jid, lid, name } of rows) {
-        if (jid) names.set(jid, name);
-        if (lid) names.set(lid, name);
-      }
+      return db.prepare<[], Row>(sql).all();
     } finally {
       db.close();
     }
   } catch (err) {
-    console.error(`[whatsapp-mcp] contact names unavailable: ${errorCode(err)}`);
+    console.error(`[whatsapp-mcp] ${file} unavailable: ${errorCode(err)}`);
+    return [];
   } finally {
     for (const suffix of SUFFIXES) fs.rmSync(target + suffix, { force: true });
   }
-  return names;
+}
+
+function loadPeople(dbDir: string, dir: string): People {
+  const names = new Map<string, string>();
+  const phones = new Map<string, string>();
+  const contacts = readOnce<{ jid: string | null; lid: string | null; name: string }>(
+    dbDir, dir, "ContactsV2.sqlite",
+    "SELECT ZWHATSAPPID AS jid, ZLID AS lid, ZFULLNAME AS name FROM ZWAADDRESSBOOKCONTACT WHERE ZFULLNAME <> ''",
+  );
+  for (const { jid, lid, name } of contacts) {
+    if (jid) names.set(jid, name);
+    if (lid) names.set(lid, name);
+  }
+  const accounts = readOnce<{ lid: string; phone: string }>(
+    dbDir, dir, "LID.sqlite",
+    "SELECT ZIDENTIFIER AS lid, ZPHONENUMBER AS phone FROM ZWAZACCOUNT WHERE ZIDENTIFIER <> '' AND ZPHONENUMBER <> ''",
+  );
+  for (const { lid, phone } of accounts) phones.set(lid, phone);
+  return { names, phones };
 }
 
 export class SnapshotManager {
@@ -136,7 +154,7 @@ export class SnapshotManager {
         if (stable || attempt >= MAX_ATTEMPTS) {
           db = openSnapshot(target);
           if (db.pragma("quick_check(1)", { simple: true }) === "ok") {
-            return { db, contacts: loadContacts(this.options.dbDir, dir), dir, takenAt };
+            return { db, people: loadPeople(this.options.dbDir, dir), dir, takenAt };
           }
           if (attempt >= MAX_ATTEMPTS) throw new Error("integrity check failed");
         }

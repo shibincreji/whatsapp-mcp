@@ -10,8 +10,8 @@ import {
   SYSTEM_TYPES, TEXT_HIDDEN_TYPES, clean, describe, formatDate, formatUnixMs, messageBody, nowCoreData, oneLine, fileSize, parseDate, snippet,
   truncate, zoneLabel,
 } from "./format.js";
-import { looksLikePhone, parseFirstName, readableName } from "./names.js";
-import { SnapshotManager, UserError, type Snapshot } from "./snapshot.js";
+import { looksLikePhone, parseFirstName, phoneOrJid, readableName } from "./names.js";
+import { SnapshotManager, UserError, type People } from "./snapshot.js";
 
 const configSchema = z.object({
   dbDir: z.string().min(1).transform((p) => p.replace(/^~(?=\/)/, os.homedir())),
@@ -172,11 +172,12 @@ const MESSAGE_SELECT = `
     LEFT JOIN ZWAGROUPMEMBER g ON g.Z_PK = m.ZGROUPMEMBER`;
 
 /**
- * Resolve sender names: saved contact, own chat with the person, WhatsApp profile name, then raw JID.
+ * Resolve sender names: saved contact, own chat with the person, WhatsApp profile name,
+ * phone number, then raw JID.
  * ZCONTACTNAME is empty for group members in current WhatsApp versions, so contacts come from the
  * separate contacts database. ZWAMESSAGE.ZPUSHNAME is never a name.
  */
-function senderNamer(db: Db, contacts: Snapshot["contacts"]): (m: MessageRow, chat: Chat) => string {
+function senderNamer(db: Db, people: People): (m: MessageRow, chat: Chat) => string {
   const profile = db.prepare<[string], { name: string | null }>("SELECT ZPUSHNAME AS name FROM ZWAPROFILEPUSHNAME WHERE ZJID = ?");
   const partner = db.prepare<[string], { name: string | null }>(
     "SELECT ZPARTNERNAME AS name FROM ZWACHATSESSION WHERE ZCONTACTJID = ? AND ZSESSIONTYPE = 0",
@@ -184,7 +185,7 @@ function senderNamer(db: Db, contacts: Snapshot["contacts"]): (m: MessageRow, ch
   const cache = new Map<string, string | undefined>();
   const byJid = (jid: string): string | undefined => {
     if (!cache.has(jid)) {
-      const contact = readableName(contacts.get(jid));
+      const contact = readableName(people.names.get(jid));
       const chatName = readableName(partner.get(jid)?.name);
       const saved = chatName && !looksLikePhone(chatName) ? chatName : undefined;
       cache.set(jid, contact ?? saved ?? readableName(profile.get(jid)?.name) ?? chatName);
@@ -196,7 +197,9 @@ function senderNamer(db: Db, contacts: Snapshot["contacts"]): (m: MessageRow, ch
     if (chat.kind === "personal") return chat.label;
     const first = parseFirstName(m.firstName);
     const name = readableName(m.contactName) ?? first.name ?? (m.memberJid ? byJid(m.memberJid) : "(group)");
-    return name ?? (first.tag ? `${m.memberJid} (group tag: ${first.tag})` : m.memberJid!);
+    if (name) return name;
+    const id = phoneOrJid(m.memberJid!, people.phones);
+    return first.tag ? `${id} (group tag: ${first.tag})` : id;
   };
 }
 
@@ -222,10 +225,10 @@ const server = new McpServer(
 type Reply = { content: { type: "text"; text: string }[]; isError?: boolean };
 
 /** Run a tool against the current snapshot. Unexpected errors are logged by name only, never with content. */
-function run(tool: string, fn: (db: Db, contacts: Snapshot["contacts"]) => string): Reply {
+function run(tool: string, fn: (db: Db, people: People) => string): Reply {
   try {
-    const { db, contacts, takenAt } = snapshots.get();
-    return { content: [{ type: "text", text: `${fn(db, contacts)}\n\n(Data as of ${formatUnixMs(takenAt, tz)} ${zone})` }] };
+    const { db, people, takenAt } = snapshots.get();
+    return { content: [{ type: "text", text: `${fn(db, people)}\n\n(Data as of ${formatUnixMs(takenAt, tz)} ${zone})` }] };
   } catch (err) {
     const known = err instanceof UserError;
     if (!known) console.error(`[whatsapp-mcp] ${tool} failed: ${err instanceof Error ? err.name : "unknown error"}`);
@@ -284,7 +287,7 @@ server.registerTool(
     annotations,
   },
   ({ chat: query, limit, before, includeSystem }) =>
-    run("get_chat", (db, contacts) => {
+    run("get_chat", (db, people) => {
       const found = resolveChat(visibleChats(db), query);
       if ("reply" in found) return found.reply;
       const { chat } = found;
@@ -317,7 +320,7 @@ server.registerTool(
       const head = `${chat.label} | ${chat.kind} | ${chat.jid ?? "no JID"}`;
       if (page.length === 0) return `${head}\nNo messages${before ? " before that point" : ""}.`;
 
-      const nameOf = senderNamer(db, contacts);
+      const nameOf = senderNamer(db, people);
       const lines = page.map((m) => `[${formatDate(m.date, tz)}] ${nameOf(m, chat)}: ${messageBody(m)}`);
       const older = more ? `\n\nOlder messages exist: call again with before "#${page[0]!.id}".` : "";
       return `${head}\n${page.length} messages, oldest first (times in ${zone})\n\n${lines.join("\n")}${older}`;
@@ -341,7 +344,7 @@ server.registerTool(
     annotations,
   },
   ({ query, chat: chatQuery, limit, after, before }) =>
-    run("search_messages", (db, contacts) => {
+    run("search_messages", (db, people) => {
       const needle = query.trim().toLowerCase();
       if (!needle) throw new UserError("Give some text to search for.");
 
@@ -371,7 +374,7 @@ server.registerTool(
       if (rows.length === 0) return "No messages match.";
 
       const byId = new Map(chats.map((c) => [c.id, c]));
-      const nameOf = senderNamer(db, contacts);
+      const nameOf = senderNamer(db, people);
       const lines = rows.slice(0, n).map((m) => {
         const chat = byId.get(m.chatId)!;
         return `- ${chat.label} | ${formatDate(m.date, tz)} | ${nameOf(m, chat)}: ${snippet(clean(m.text ?? ""), needle)}`;
@@ -398,7 +401,7 @@ server.registerTool(
     annotations,
   },
   ({ limit, perChat, type, includeMuted }) =>
-    run("get_unread", (db, contacts) => {
+    run("get_unread", (db, people) => {
       const unread = visibleChats(db).filter((c) => (c.unread ?? 0) !== 0 && (type === "all" || c.kind === type));
       const rank = (c: Chat): number => (c.kind === "group" ? 2 : c.business ? 1 : 0);
       const wanted = unread.filter((c) => includeMuted || !c.muted).sort((a, b) => rank(a) - rank(b));
@@ -410,7 +413,7 @@ server.registerTool(
               (SELECT MAX(ZMESSAGEDATE) FROM ZWAMESSAGE WHERE ZCHATSESSION = ? AND ZISFROMME = 1), -1e18)
           ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT ?`,
       );
-      const nameOf = senderNamer(db, contacts);
+      const nameOf = senderNamer(db, people);
       const entries = wanted.map((chat) => {
         const count = Math.min(chat.unread ?? 0, clamp(perChat));
         return { chat, rows: count > 0 ? newest.all(chat.id, systemTypes, chat.id, count) : [], take: 0 };
@@ -465,7 +468,7 @@ server.registerTool(
     annotations,
   },
   ({ chat: chatQuery, limit }) =>
-    run("list_starred", (db, contacts) => {
+    run("list_starred", (db, people) => {
       const scope = scopeChats(db, chatQuery);
       if ("reply" in scope) return scope.reply;
       const n = clamp(limit);
@@ -478,7 +481,7 @@ server.registerTool(
         .all(idList(scope.chats), n + 1);
       if (rows.length === 0) return "No starred messages found in this Mac's copy of WhatsApp.";
       const byId = new Map(scope.chats.map((c) => [c.id, c]));
-      const nameOf = senderNamer(db, contacts);
+      const nameOf = senderNamer(db, people);
       const lines = rows.slice(0, n).map((m) => {
         const chat = byId.get(m.chatId)!;
         return `- ${chat.label} | ${formatDate(m.date, tz)} | ${nameOf(m, chat)}: ${messageBody(m)}`;
@@ -522,7 +525,7 @@ server.registerTool(
     annotations,
   },
   ({ query, type, sender, chat: chatQuery, limit, after, before }) =>
-    run("find_media", (db, contacts) => {
+    run("find_media", (db, people) => {
       const scope = scopeChats(db, chatQuery);
       if ("reply" in scope) return scope.reply;
 
@@ -543,7 +546,7 @@ server.registerTool(
       }
 
       const byId = new Map(scope.chats.map((c) => [c.id, c]));
-      const nameOf = senderNamer(db, contacts);
+      const nameOf = senderNamer(db, people);
       const from = sender === undefined ? "" : normalize(sender);
       // Names are resolved outside SQL, so the sender filter and the limit are applied here.
       const matches = db

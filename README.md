@@ -43,10 +43,10 @@ flowchart LR
 
 ## Privacy and safety
 
-- The server copies the three `ChatStorage.sqlite` files to a private temp folder and opens only that copy, read-only. It reads contact names from a copy of `ContactsV2.sqlite` in the same way, and deletes that copy straight away. `src/db.ts` refuses any path inside the WhatsApp folder.
+- The server copies the three `ChatStorage.sqlite` files to a private temp folder and opens only that copy, read-only. It reads contact names and phone numbers from copies of `ContactsV2.sqlite` and `LID.sqlite` in the same way, and deletes those copies straight away. `src/db.ts` refuses any path inside the WhatsApp folder.
 - The copy is replaced when it is older than `snapshotTtlSeconds` and deleted when the server exits. If the server is killed, the next start deletes the leftover copy.
 - The server itself makes no network calls and cannot send messages. Logs contain only status and error names.
-- **Whatever a tool returns becomes part of your conversation with Claude, so it is sent to Anthropic.** Exclude any chat you do not want read.
+- **Whatever a tool returns becomes part of your conversation with Claude, so it is sent to Anthropic.** That includes the phone numbers of group members who have no name. Exclude any chat you do not want read.
 
 ## Setup
 
@@ -120,7 +120,7 @@ Add the full chat name (any case), the JID, or the part of the JID before `@` to
 - Some mutes are stored under a different kind of ID that matches no chat, so `get_unread` may still show those chats.
 - `list_starred` has only been tested with simulated stars, because the test database had none.
 - `[business message]` shows a notification's header, body and footer, but not its buttons.
-- Many group members show as a raw ID such as `…@lid`, because they are not saved contacts and WhatsApp has no profile name for them here. If they set a tag for the group, it is shown next to the ID.
+- Group members who are not saved contacts and have no profile name here show as their phone number, or as a raw ID such as `…@lid` if there is no number either. If they set a tag for the group, it is shown next to it.
 - Business accounts are recognised from undocumented flags and message types, so a small business using an ordinary account counts as a person.
 - Message types that could not be identified show as `[type N]` (about 1% of messages in testing). The labels are in `src/format.ts`. `[deleted]` (type 14) and type 10 as `[system]` are likely, not certain.
 - Only messages synced to WhatsApp Desktop on this Mac are available.

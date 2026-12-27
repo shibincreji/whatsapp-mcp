@@ -11,6 +11,13 @@ export function looksLikePhone(name: string): boolean {
   return /^\+?[\d\s().-]+$/.test(name);
 }
 
+/** "+<number>" for a person's JID, or the JID itself when WhatsApp has no number for it here. */
+export function phoneOrJid(jid: string, phones: ReadonlyMap<string, string>): string {
+  const number = phones.get(jid) ?? /^(\d+)@s\.whatsapp\.net$/.exec(jid)?.[1];
+  const digits = number?.replace(/\D/g, "");
+  return digits ? `+${digits}` : jid;
+}
+
 /**
  * ZWAGROUPMEMBER.ZFIRSTNAME usually holds "+" and a base64 protobuf record instead of a name.
  * "+IAE=" is an empty record. Field 1 is the tag a member chose for that group, which is not a name.
